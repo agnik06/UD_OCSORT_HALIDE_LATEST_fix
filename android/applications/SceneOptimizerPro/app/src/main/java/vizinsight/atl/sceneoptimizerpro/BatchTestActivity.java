@@ -293,7 +293,14 @@ public class BatchTestActivity extends AppCompatActivity {
                 }
                 List<VZEntity> entities = null;
                 try{
-                    entities = object_detector.execute(image_path,IMAGEFORMAT_RGBA,image_name); //modified for raw dumps
+                    // Pass NV21 so VZImageSegmenter.execute(String,int,String)
+                    // routes through VZImageDecoder.IMAGE_FORMAT_YUV420 (which
+                    // produces an NV21 byte buffer) instead of the RGBA path.
+                    // Downstream, preprocess_detector_input_halide() requires
+                    // image_format == NV21 (or NV12) for the Halide AOT
+                    // fast-path to fire; with RGBA it would skip Halide and
+                    // take the OpenCV fallback (the cause of is_yuv=0 logs).
+                    entities = object_detector.execute(image_path,IMAGEFORMAT_NV21,image_name); //modified for raw dumps
 
                 }catch(OutOfMemoryError e){
                     showToast(image_path+" size is large. So ignoring the image to proess");

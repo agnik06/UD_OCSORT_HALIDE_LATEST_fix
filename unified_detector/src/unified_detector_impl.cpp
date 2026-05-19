@@ -680,70 +680,33 @@ bool UnifiedDetectorImpl::execute(char* image_buffer, int width, int height, int
 }
 
 bool UnifiedDetectorImpl::execute(UNIFIED_DETECTOR_MODE::Mode mode, char* data, int width,int height,int image_rotation,unified_detector::UnifiedDetector::UNIFIED_DETECTOR_EXECUTE_PARAM::ImageFormat image_format,char *file_name){
-  if (!this->init_done) {
-    LOGV("VZ Debug: Execute called without proper init completion. Execute aborted !");
-    return false;
-  }else if(width <=0 || height <= 0){
-    LOGV("Image meta data is not proper.. image width : %d, image height : %d",width,height);
-    return false;
-  }
-  cv::Mat image(height, width, CV_8UC3, data);
-  LOGV("execute called with width: %d and height: %d image_rotation : %d, mode : %d",width,height,image_rotation,static_cast<int>(mode));
-  auto start_time = CURRENT_TIME;
-  int target_height =384;
-  int target_width = 384;
-  if(mode == UNIFIED_DETECTOR_MODE::Mode::OD){
-    //this->detector_net->get_target_dimen(target_width, target_height);
-    LOGV("execute called with target_width: %d and target_height: %d",target_width,target_height);
-    cv::Mat target_image;
-    cv::resize(image, image, cv::Size(target_width, target_height));
-    image.convertTo(target_image, CV_MAKE_TYPE(CV_32F, 3));
-		if(this->detector_compute_unit != 3){
-			//LOGV("VZ Debug: Substracting channels means 128.0, 128.0, 128.0 in library");
-			target_image = (target_image - cv::Scalar(128.0, 128.0, 128.0)) / 1.0;
-		}
-    std::vector<snap::DataBuffer> inputs, outputs;
-    std::string detector = "detector";
-    snap_utils::prepare_snap_input(target_image, inputs, 384,384,3, this->detector_compute_unit, detector);
-    auto model_execute_start_time = CURRENT_TIME;
-    // passing the inputs as vector, getting the outputs as vector
-    detector_snap_wrapper->ExecuteSNAP(inputs, &outputs);
-    auto model_execute_end_time = CURRENT_TIME;
-    LOGV("VZ Debug: Execute : Total time taken for model %s: %lld ms",detector_model_name.c_str(), model_execute_end_time - model_execute_start_time);
-	int n, c, h, w, data_format;
-  snap_utils::get_output_dimensions(outputs,n,c,h,w,detector);
-  if(outputs[0].dataFormat == snap::DataFormat::NCHW){
-    LOGV("SNAP Output shape for detector is [%s] and dimensions are n :[%d], c :[%d], h :[%d], w:[%d]", outputs[0].dataFormat==snap::DataFormat::NHWC ? "NHWC":"NCHW", n,c,h,w);
-  }else{
-    LOGV("SNAP Output shape for detector is [%s] and dimensions are n :[%d], h :[%d], w :[%d], c:[%d]", outputs[0].dataFormat==snap::DataFormat::NHWC ? "NHWC":"NCHW", n,h,w,c);
-  }
-  float *layer_output_flattened = static_cast<float *>(outputs[0].data);
-  //std::vector<int> output_shape;
-  //layer_output_flattened = this->detector_net->get_layer_output_shape(detector_output_layer_names[0].c_str(), output_shape);
-  Tensor2D<float> output_tensor(layer_output_flattened, h, w);
-  std::vector<std::vector<float> > final_boxes;
-	final_boxes.clear();
-	final_boxes = m_decoder->decode(output_tensor, m_decoder->score_threshold, m_decoder->nms_threshold);
-    std::vector<unified_detector::BoundingBox> boxes = detector_utils::get_boxes_from_2D_tensors(final_boxes, image);
-    result_boxes = boxes;
-    if(!boxes.empty()){
-        result_boxes = this->roi_mapper->map(result_boxes);
-        result_boxes = this->pet_roi_filterer->filter(result_boxes, target_image,mode);
-        result_boxes = this->text_roi_filterer->filter(result_boxes, target_image,mode);
-        result_boxes = detector_utils::correct_roi_boxes(result_boxes, target_width,target_height,image_rotation,width,height);
-      }else{
-        result_boxes.clear();
-        LOGV("No boxes found returning false");
-        auto execute_finish = CURRENT_TIME;
-        LOGV("VZ Debug: Execute from AAR: Total time taken: %lld ms",execute_finish - start_time);
-        return false;
-    }
-    auto execute_finish = CURRENT_TIME;
-    LOGV("VZ Debug: Execute from AAR: Total time taken: %lld ms",execute_finish - start_time);
-    return true;
-  }
-  return false;
-
+  // AAR/JAR-support entry point (called from executeWithByteArrayJNI and
+  // therefore from BatchTestActivity).
+  //
+  // Previously this overload had its own hand-rolled, BGR-only inline
+  // preprocess: cv::Mat(h, w, CV_8UC3, data) + resize + float-convert
+  // + mean-subtract. That bypassed preprocess_detector_input_halide()
+  // entirely, so the Halide AOT fast-path could never fire on the
+  // batch-test path no matter what image_format was passed. It also
+  // meant NV21/NV12 buffers would be mis-wrapped as 3-channel BGR
+  // (1.5 vs 3 bytes/pixel) and read out of bounds.
+  //
+  // The fix is to forward to the main execute() overload, which
+  // takes the lock, dispatches by mode, and calls
+  // detector_execute() -> preprocess_detector_input_halide() -- the
+  // exact same pipeline the live-camera path uses. As a side benefit
+  // this also gives batch testing rotation correction
+  // (correct_roi_boxes), proper ROI mapping/filtering, and ODCLS
+  // support, none of which the old inline body had.
+  //
+  // ZoomType::NORMAL + use_similarity=false preserves the prior
+  // semantics (no zoom-aware behaviour, no similarity check) for
+  // existing AAR consumers.
+  LOGV("VZ Debug: AAR execute() forwarding to main execute() pipeline (width=%d height=%d image_format=%d)", width, height, static_cast<int>(image_format));
+  return this->execute(data, width, height, image_rotation, image_format,
+                       false, mode,
+                       UNIFIED_DETECTOR_EXECUTE_PARAM::ZoomType::NORMAL,
+                       file_name);
 }
 void UnifiedDetectorImpl::get_tracking_non_tracking_boxes(const std::vector<unified_detector::BoundingBox>& detector_boxes,
                                                           std::vector<unified_detector::BoundingBox>& tracker_boxes,

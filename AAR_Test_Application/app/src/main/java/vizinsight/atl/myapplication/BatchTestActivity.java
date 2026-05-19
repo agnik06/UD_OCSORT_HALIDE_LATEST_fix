@@ -219,21 +219,23 @@ public class BatchTestActivity extends AppCompatActivity {
                         InputStream inputStream = getContentResolver().openInputStream(file.getUri());
                         Bitmap bitmap = BitmapFactory.decodeStream(inputStream);
 
+                        // Halide AOT preprocess in the AAR fast-paths NV21/NV12 only.
+                        // Even W/H is required because chroma is sampled 2:2:0 — the
+                        // Halide UV-plane wrapper assumes a chroma row stride of W
+                        // bytes, which only holds when W is even (see halide_preprocess.cpp).
+                        if ((bitmap.getWidth() & 1) != 0 || (bitmap.getHeight() & 1) != 0) {
+                            int evenW = bitmap.getWidth()  & ~1;
+                            int evenH = bitmap.getHeight() & ~1;
+                            bitmap = Bitmap.createBitmap(bitmap, 0, 0, evenW, evenH);
+                        }
+
                         int height = bitmap.getHeight();
                         int width = bitmap.getWidth();
                         Log.d(TAG,"Bitmap Width : "+width+" Height : "+height);
-                        ByteBuffer buffer = ByteBuffer.allocateDirect(width * height * 3);
-                        int[] pixels = new int[width * height];
-                        bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
-                        for (int j = 0; j < pixels.length; j++) {
-                            int pixel = pixels[j];
-                            buffer.put((byte) Color.blue(pixel)); // B
-                            buffer.put((byte) Color.green(pixel)); // G
-                            buffer.put((byte) Color.red(pixel)); // R
-                        }
-                        buffer.rewind();
-                        byte[] bgrByteArr = buffer.array();
-                        ArrayList<DetectorBoxInfo> boxInfos = MainActivity.unifiedDetector.getDetectorBoxInfo(bgrByteArr,bitmap.getWidth(), bitmap.getHeight(), 0,1);
+
+                        byte[] nv21Bytes = bitmapToNV21(bitmap);
+
+                        ArrayList<DetectorBoxInfo> boxInfos = MainActivity.unifiedDetector.getDetectorBoxInfo(nv21Bytes, width, height, 0, IMAGEFORMAT_NV21);
                         Bitmap bitmap1 = bitmap.copy(Bitmap.Config.ARGB_8888,true);
                         Canvas canvas = new Canvas(bitmap1);
                         Paint paint = new Paint();
@@ -310,4 +312,44 @@ public class BatchTestActivity extends AppCompatActivity {
         }
     }
 
+    // Encodes an ARGB_8888 bitmap to NV21 (Y plane followed by interleaved VU).
+    // The output layout matches what halide_preprocess.cpp expects when
+    // image_format == NV21: y_data at offset 0, uv_data at offset W*H, chroma
+    // row stride == W bytes (W/2 V-U pairs per row). Caller must ensure
+    // bitmap dimensions are even.
+    private static byte[] bitmapToNV21(Bitmap bitmap) {
+        final int width  = bitmap.getWidth();
+        final int height = bitmap.getHeight();
+        int[] argb = new int[width * height];
+        bitmap.getPixels(argb, 0, width, 0, 0, width, height);
+        byte[] yuv = new byte[width * height * 3 / 2];
+        encodeYUV420SP_NV21(yuv, argb, width, height);
+        return yuv;
+    }
+
+    // BT.601 limited-range RGB->YUV, then pack as NV21 (V before U).
+    private static void encodeYUV420SP_NV21(byte[] yuv420sp, int[] argb, int width, int height) {
+        final int frameSize = width * height;
+        int yIndex  = 0;
+        int uvIndex = frameSize;
+        int index   = 0;
+        for (int j = 0; j < height; j++) {
+            for (int i = 0; i < width; i++) {
+                int R = (argb[index] >> 16) & 0xff;
+                int G = (argb[index] >>  8) & 0xff;
+                int B =  argb[index]        & 0xff;
+
+                int Y = ((  66 * R + 129 * G +  25 * B + 128) >> 8) +  16;
+                int U = (( -38 * R -  74 * G + 112 * B + 128) >> 8) + 128;
+                int V = (( 112 * R -  94 * G -  18 * B + 128) >> 8) + 128;
+
+                yuv420sp[yIndex++] = (byte) (Y < 0 ? 0 : (Y > 255 ? 255 : Y));
+                if ((j & 1) == 0 && (i & 1) == 0) {
+                    yuv420sp[uvIndex++] = (byte) (V < 0 ? 0 : (V > 255 ? 255 : V));
+                    yuv420sp[uvIndex++] = (byte) (U < 0 ? 0 : (U > 255 ? 255 : U));
+                }
+                index++;
+            }
+        }
+    }
 }

@@ -34,7 +34,15 @@ bool preprocess_detector_input_halide(
 #ifdef USE_HALIDE_PREPROCESS
     // Halide path is only valid for NV21/NV12 at the model's native size.
     // Anything else (RGBA, BGR, non-384) drops to the OpenCV fallback below.
-    if (is_yuv && target_width == 384 && target_height == 384 && width > 0 && height > 0) {
+    // Even W/H is required: the UV-plane wrapper below assumes a chroma row
+    // stride of `width` bytes, which is the true NV21/NV12 row pitch only when
+    // width is even. Odd width would read 1 byte short per chroma row and
+    // corrupt the output. This guard keeps the Halide path safe for any
+    // future live-camera resolution; production camera previews are always
+    // even-dimensioned, so this should never reject a real frame.
+    const bool even_dims = (width % 2 == 0) && (height % 2 == 0);
+    if (is_yuv && target_width == 384 && target_height == 384 &&
+        width > 0 && height > 0 && even_dims) {
 
         // ---- Wrap the Y plane (no copy) -------------------------------------
         auto* y_data = reinterpret_cast<uint8_t*>(image_buffer);
@@ -86,13 +94,28 @@ bool preprocess_detector_input_halide(
             LOGV("VZ Debug: ud_preprocess_aot returned non-zero (%d), falling back", rc);
             // Fall through to OpenCV path below.
         } else {
-            // Reconstruct the uint8 BGR mat ONLY when DUMPBOX is enabled —
-            // it's the only consumer of bgr_u8 in this codebase. Doing this
-            // unconditionally cost ~0.04 ms of tracker time on average due to
-            // cache pollution from the 1.7 MB float-to-uint8 pass running
-            // right before SNAP detector inference. In release builds
-            // (DUMPBOX undefined), leave bgr_u8 empty.
+            // Downstream consumers in detector_execute
+            //   - detector_utils::get_boxes_from_2D_tensors(final_boxes, image)
+            //   - pet_roi_filterer->filter(result_boxes, image, mode)
+            //   - text_roi_filterer->filter(result_boxes, image, mode)
+            // all read `image.cols` and `image.rows` (and nothing else) from
+            // the bgr_u8 Mat. If we leave bgr_u8 empty here, cols/rows are 0
+            // and every detection box collapses to (0,0,0,0) and the filterers
+            // either divide by zero or index out of bounds -> crash.
+            //
+            // Previous comment claimed DUMPBOX was the only consumer of bgr_u8
+            // and skipped this step in release builds to save ~0.04 ms of cache
+            // pollution from a 1.7 MB float-to-uint8 pass. That comment was
+            // wrong — the three call sites above also need it (for dimensions
+            // only). The fix: allocate a properly-sized cv::Mat header so
+            // .cols / .rows are correct, but skip the actual pixel conversion
+            // unless DUMPBOX is on (we don't need the pixel data in release).
+            // create() costs one ~400 KB allocation per frame with no data
+            // write, so the original cache-pollution concern doesn't apply.
+            result.bgr_u8.create(target_height, target_width, CV_8UC3);
 #ifdef DUMPBOX
+            // DUMPBOX needs the actual pixel data (image is written to disk),
+            // so do the full inverse-normalize float-to-uint8 pass.
             result.input_f32.convertTo(result.bgr_u8, CV_8UC3, 1.0, 128.0);
 #endif
 
